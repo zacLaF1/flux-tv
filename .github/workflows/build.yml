@@ -1,0 +1,105 @@
+name: Compiler le APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Clé de signature
+        run: base64 -d app/flux.keystore.b64 > app/flux.keystore
+      - name: Compiler
+        run: |
+          set -o pipefail
+          gradle :app:assembleRelease --no-daemon 2>&1 | tee build.log
+      - name: Publier les erreurs de compilation
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -E "^e: |error:|What went wrong|FAILURE" -A4 build.log > erreurs-compilation.txt || cp build.log erreurs-compilation.txt
+          gh release delete erreurs --yes --cleanup-tag || true
+          gh release create erreurs erreurs-compilation.txt build.log --prerelease --title "Erreurs de compilation (build ${{ github.run_number }})" --notes "Compilation échouée"
+      - name: Effacer les anciennes erreurs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete erreurs --yes --cleanup-tag || true
+      - name: Renommer
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk Flux-FireTV.apk
+          echo $((100 + ${{ github.run_number }})) > version.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Flux-FireTV
+          path: Flux-FireTV.apk
+      - name: Publier la version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest Flux-FireTV.apk version.txt --title "Flux pour Fire TV (build ${{ github.run_number }})" --notes "Compilé automatiquement à partir de ${{ github.sha }}"
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Flux-FireTV
+      - name: Activer KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Faux serveur IPTV
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          cd test
+          # trois vraies qualités : ch1 = SD léger (~0,4 Mb/s), ch3 = HD (~1,5 Mb/s), ch2 = Full HD (~4 Mb/s)
+          # (Super Ecran FHD -> ch2, HD -> ch3, SD -> ch1) pour tester la qualité intelligente
+          enc() { ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=$2:rate=25" -f lavfi -i "sine=frequency=$4" -t 60 -c:v libx264 -preset veryfast -b:v $3 -maxrate $3 -bufsize $3 -pix_fmt yuv420p -c:a aac -b:a 64k -f mpegts $1.ts; }
+          enc ch1 426x240 350k 300; enc ch2 1280x720 4M 600; enc ch3 854x480 1500k 900
+          ffmpeg -loglevel error -y -f lavfi -i "smptebars=size=640x360:rate=25" -f lavfi -i sine -t 30 -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -movflags +faststart movie.mp4
+          # relancé tout seul s'il s'arrête, pour que les tests ne tombent pas sur « serveur muet »
+          nohup bash -c 'while true; do node mock.js; echo "mock arrêté, relance"; sleep 1; done' > mock.log 2>&1 &
+          sleep 2 && curl -s "http://127.0.0.1:8899/player_api.php?username=u&password=p" | head -c 200
+      - name: Tester sur une Fire TV virtuelle
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: android-tv
+          arch: x86
+          profile: tv_1080p
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash test/run.sh
+      - name: Publier les captures
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la shots || { echo "aucune capture"; exit 0; }
+          (cd shots && zip -q ../captures.zip *)
+          gh release delete tests --yes --cleanup-tag || true
+          sleep 8
+          for essai in 1 2 3; do
+            gh release create "tests" shots/*.png shots/*.txt captures.zip --prerelease --target main \
+              --title "Tests automatiques (build ${{ github.run_number }})" --notes "Captures de la Fire TV virtuelle" && break
+            echo "nouvel essai dans 15 s"; sleep 15
+          done

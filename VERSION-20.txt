@@ -1,0 +1,2 @@
+Flux TV - version 20
+v19 + protection des infos de l'abonnement + corrections du test v19.
